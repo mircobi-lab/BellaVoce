@@ -2,6 +2,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "VoiceEngine.h"
+#include "Meters.h"
 
 namespace bellavoce
 {
@@ -51,6 +52,10 @@ public:
     bool loadPreset (const juce::File&);
 
     bellavoce::Meters meters() const;
+    // misure per il pannello
+    bellavoce::WaveHistory inWave, outWave;
+    bellavoce::Loudness loudness;
+    std::atomic<float> inPeak { 0 }, outPeak { 0 };       // massimo dall'ultima lettura del pannello
 
     // lettore di file (solo nell'app autonoma): il file entra nell'effetto al posto del microfono
     bool isStandalone() const { return wrapperType == wrapperType_Standalone || forceStandalone; }

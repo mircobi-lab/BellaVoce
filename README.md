@@ -43,6 +43,8 @@ Rispetto ai processori di una volta ci sono in più:
 - vibrato agganciabile al tempo della DAW;
 - confronto A/B e preset salvabili come file `.bvoce` in Documenti/MBStudio91/BellaVoce;
 - nell'app autonoma un lettore: si apre (o si trascina sulla finestra) un file MP3, WAV, FLAC, AIFF o OGG, che entra nell'effetto al posto del microfono, con PLAY, STOP, LOOP e la forma d'onda per spostarsi; ESPORTA WAV salva il file elaborato a 24 bit, già allineato senza latenza;
+- misuratori a LED di ingresso e uscita con le zone verde, ambra da -6 dB e rossa da 0 dB, e loudness in LUFS (momentanea, a breve termine e integrata, con RESET) secondo la norma ITU-R BS.1770;
+- le forme d'onda di ingresso e uscita che scorrono, con gli stessi colori dei picchi;
 - monitor con la nota cantata, i centesimi, le formanti e l'attività di ogni blocco.
 
 ## Come funziona

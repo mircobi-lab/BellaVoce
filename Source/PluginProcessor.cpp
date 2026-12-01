@@ -123,6 +123,8 @@ void BellaVoceProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     engine.prepare (sampleRate, samplesPerBlock);
     setLatencySamples (engine.latency());
+    inWave.prepare (sampleRate); outWave.prepare (sampleRate);
+    loudness.prepare (sampleRate);
     if (std::atomic_load (&player) != nullptr && std::abs (playerSr - sampleRate) > 0.5) { playing = false; needsReload = true; }
     mono.assign ((size_t) juce::jmax (1, samplesPerBlock), 0.f);
     right = mono;
@@ -184,8 +186,21 @@ void BellaVoceProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
             for (int c = 0; c < inCh; ++c) x += buffer.getReadPointer (c)[i];
             mono[(size_t) i] = inCh > 1 ? x * 0.5f : x;
         }
+    {
+        float pk = inPeak.load();
+        for (int i = 0; i < n; ++i) { inWave.push (mono[(size_t) i]); pk = std::max (pk, std::abs (mono[(size_t) i])); }
+        inPeak = pk;
+    }
     engine.setSettings (readSettings());
     engine.process (mono.data(), buffer.getWritePointer (0), buffer.getWritePointer (1), n);
+    {
+        const float* L = buffer.getReadPointer (0); const float* R = buffer.getReadPointer (1);
+        float pk = outPeak.load();
+        for (int i = 0; i < n; ++i) { outWave.push (L[i]); pk = std::max (pk, std::max (std::abs (L[i]), std::abs (R[i]))); }
+        outPeak = pk;
+        if (loudness.resetRequested.exchange (false)) loudness.reset();
+        loudness.process (L, R, n);
+    }
     for (int c = 2; c < buffer.getNumChannels(); ++c) buffer.clear (c, 0, n);
     const juce::SpinLock::ScopedTryLockType lock (meterLock);
     if (lock.isLocked()) lastMeters = engine.meters();

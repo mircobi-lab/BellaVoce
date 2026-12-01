@@ -6,7 +6,7 @@ using namespace bellavoce;
 
 namespace
 {
-constexpr int W = 1120, H = 724, playerH = 74;
+constexpr int W = 1120, H = 800, playerH = 74;
 const juce::Colour laneColour[numBlocks] = { C::ledBlue, C::ledGreen, C::ledGreen, C::ledRed, C::ledAmber, C::ledBlue };
 
 juce::String noteName (float hz)
@@ -164,6 +164,9 @@ BellaVoceEditor::BellaVoceEditor (BellaVoceProcessor& p) : AudioProcessorEditor 
         buildOverview();
     }
 
+    addAndMakeVisible (lufsReset);
+    lufsReset.onClick = [this] { proc.loudness.resetRequested = true; lufsI = -100; };
+
     refreshPresets();
     setSize (W, H + (proc.isStandalone() ? playerH : 0));
     startTimerHz (30);
@@ -191,6 +194,17 @@ void BellaVoceEditor::refreshPresets()
 void BellaVoceEditor::timerCallback()
 {
     shown = proc.meters();
+    // picchi: salita immediata, discesa di circa 20 dB al secondo, tenuta del massimo per un secondo
+    auto ball = [] (float& db, float& hold, int& holdT, float peak)
+    {
+        const float d = juce::Decibels::gainToDecibels (peak, -100.f);
+        db = d > db ? d : std::max (d, db - 0.7f);
+        if (d >= hold) { hold = d; holdT = 30; } else if (--holdT <= 0) hold = std::max (-100.f, hold - 1.5f);
+    };
+    ball (inDb, inHold, inHoldT, proc.inPeak.exchange (0.f));
+    ball (outDb, outHold, outHoldT, proc.outPeak.exchange (0.f));
+    static int tick = 0;
+    if (++tick % 10 == 0) lufsI = proc.loudness.integrated();
     for (int b = 0; b < numBlocks; ++b)
     {
         const float t = proc.params.getRawParameterValue (juce::String (blockIds[b]) + "_on")->load() > 0.5f ? shown.activity[(size_t) b] : 0.f;
@@ -207,6 +221,7 @@ void BellaVoceEditor::timerCallback()
     aButton.setToggleState (proc.activeSlot == 0, juce::dontSendNotification);
     bButton.setToggleState (proc.activeSlot == 1, juce::dontSendNotification);
     repaint (monitorArea);
+    repaint (meterArea);
 }
 
 bool BellaVoceEditor::isInterestedInFileDrag (const juce::StringArray& files)
@@ -332,7 +347,13 @@ void BellaVoceEditor::resized()
         prevButton.setBounds (h.removeFromRight (30).withSizeKeepingCentre (30, 28));
     }
     r.removeFromTop (6);
-    monitorArea = r.removeFromTop (150);
+    monitorArea = r.removeFromTop (226);
+    {
+        auto m = monitorArea.reduced (10, 8);
+        meterArea = m.removeFromRight (250);
+        waveArea2 = m.removeFromBottom (66);
+        lufsReset.setBounds (meterArea.getRight() - 62, meterArea.getBottom() - 24, 60, 22);
+    }
     r.removeFromTop (12);
     auto bottom = r.removeFromBottom (140);
     const int mw = (r.getWidth() - 2 * 14) / 3, mh = (r.getHeight() - 12) / 2;
@@ -382,7 +403,9 @@ void BellaVoceEditor::paintKnobLabel (juce::Graphics& g, const Knob& k)
 void BellaVoceEditor::paintMonitor (juce::Graphics& g, juce::Rectangle<float> a)
 {
     ui::paintRecess (g, a);
-    auto in = a.reduced (14.f, 10.f);
+    paintWaves (g, waveArea2.toFloat());
+    paintLufs (g, meterArea.toFloat());
+    auto in = a.reduced (14.f, 10.f).withTrimmedRight ((float) meterArea.getWidth() + 10.f).withTrimmedBottom ((float) waveArea2.getHeight() + 6.f);
     // nota cantata
     auto noteA = in.removeFromLeft (220.f);
     const bool hasPitch = shown.pitchHz > 0;
@@ -397,21 +420,6 @@ void BellaVoceEditor::paintMonitor (juce::Graphics& g, juce::Rectangle<float> a)
     g.drawText ("USCITA " + juce::String (shown.outPitchSemis >= 0 ? "+" : "") + juce::String (shown.outPitchSemis, 2) + " ST   FORMANTI "
                 + juce::String (shown.formantSemis >= 0 ? "+" : "") + juce::String (shown.formantSemis, 1),
                 noteA.removeFromTop (18.f), juce::Justification::centredLeft, false);
-
-    // misuratori
-    auto meters = in.removeFromRight (70.f);
-    auto meter = [&] (juce::Rectangle<float> r, float db, const juce::String& lbl)
-    {
-        auto bar = r.withTrimmedBottom (16.f).withSizeKeepingCentre (10.f, r.getHeight() - 16.f);
-        g.setColour (juce::Colour (0xff111214)); g.fillRect (bar);
-        const float v = juce::jlimit (0.f, 1.f, (db + 60.f) / 60.f);
-        auto lit = bar.withTrimmedTop (bar.getHeight() * (1 - v));
-        g.setColour (db > -1.f ? C::ledRed : (db > -12.f ? C::ledAmber : C::ledGreen));
-        g.fillRect (lit);
-        ui::paintPrinted (g, r.removeFromBottom (14.f), lbl, 10.f);
-    };
-    meter (meters.removeFromLeft (35.f), shown.inputDb, "IN");
-    meter (meters, shown.outputDb, "OUT");
 
     // corsie di attivita' dei sei blocchi
     in.removeFromLeft (10.f); in.removeFromRight (16.f);
@@ -437,6 +445,96 @@ void BellaVoceEditor::paintMonitor (juce::Graphics& g, juce::Rectangle<float> a)
                         bar.reduced (6.f, 0.f), juce::Justification::centredRight, false);
         }
     }
+}
+
+void BellaVoceEditor::paintLedMeter (juce::Graphics& g, juce::Rectangle<float> r, float db, float holdDb, const juce::String& label)
+{
+    // misuratore a LED da -60 a +3 dB: verde fino a -6, ambra fino a 0, rosso oltre
+    ui::paintPrinted (g, r.removeFromBottom (13.f), label, 10.f);
+    const int segs = 32;
+    const float lo = -60.f, hi = 3.f, gap = 2.f;
+    const float h = (r.getHeight() - gap * (segs - 1)) / segs;
+    auto colourFor = [] (float d) { return d >= 0.f ? C::ledRed : (d >= -6.f ? C::ledAmber : C::ledGreen); };
+    const int holdSeg = (int) std::floor ((holdDb - lo) / (hi - lo) * segs);
+    for (int i = 0; i < segs; ++i)
+    {
+        const float segDb = lo + (hi - lo) * (i + 0.5f) / segs;
+        auto seg = juce::Rectangle<float> (r.getX(), r.getBottom() - (i + 1) * h - i * gap, r.getWidth(), h);
+        const bool lit = db >= segDb || i == holdSeg;
+        g.setColour (lit ? colourFor (segDb) : colourFor (segDb).withAlpha (0.12f));
+        g.fillRoundedRectangle (seg, 1.f);
+        if (lit) { g.setColour (colourFor (segDb).withAlpha (0.25f)); g.fillRoundedRectangle (seg.expanded (1.5f), 2.f); }
+    }
+}
+
+void BellaVoceEditor::paintLufs (juce::Graphics& g, juce::Rectangle<float> a)
+{
+    auto meters = a.removeFromLeft (96.f).reduced (4.f, 4.f);
+    // scala in dB accanto ai LED
+    paintLedMeter (g, meters.removeFromLeft (28.f), inDb, inHold, "IN");
+    auto scale = meters.removeFromLeft (30.f).withTrimmedBottom (13.f);
+    g.setFont (ui::Fonts::label (9.f));
+    for (float d : { 0.f, -6.f, -12.f, -24.f, -48.f })
+    {
+        const float y = scale.getBottom() - (d + 60.f) / 63.f * scale.getHeight();
+        g.setColour (d >= 0 ? C::ledRed : (d >= -6 ? C::ledAmber : C::printDim));
+        g.drawText (juce::String ((int) d), juce::Rectangle<float> (scale.getX(), y - 5.f, scale.getWidth(), 10.f), juce::Justification::centred, false);
+    }
+    paintLedMeter (g, meters.removeFromLeft (28.f), outDb, outHold, "OUT");
+
+    // loudness
+    a.removeFromLeft (8.f);
+    const float m = proc.loudness.momentary.load(), s = proc.loudness.shortTerm.load();
+    auto txt = [] (float v) { return v <= -99.f ? juce::String ("--") : juce::String (v, 1); };
+    auto zone = [] (float v) { return v > -9.f ? C::ledRed : (v > -14.f ? C::ledAmber : C::ledGreen); };   // -14 LUFS: livello delle piattaforme di ascolto
+    auto row = [&] (const juce::String& lbl, float v, bool big)
+    {
+        auto r = a.removeFromTop (big ? 46.f : 26.f);
+        g.setFont (ui::Fonts::label (11.f)); g.setColour (C::printDim);
+        g.drawText (lbl, r.removeFromLeft (64.f), juce::Justification::centredLeft, false);
+        g.setFont (big ? ui::Fonts::display (40.f) : ui::Fonts::display (22.f));
+        g.setColour (v <= -99.f ? C::printDim : zone (v));
+        g.drawText (txt (v), r, juce::Justification::centredLeft, false);
+    };
+    ui::paintPrinted (g, a.removeFromTop (14.f), "LOUDNESS (LUFS)", 10.f, juce::Justification::left);
+    row ("MOMENT.", m, true);
+    row ("BREVE", s, false);
+    row ("INTEGR.", lufsI, false);
+    // barra della loudness momentanea, da -40 a 0
+    auto bar = a.removeFromTop (14.f).withTrimmedRight (4.f);
+    const int segs = 20;
+    for (int i = 0; i < segs; ++i)
+    {
+        const float v = -40.f + 40.f * (i + 0.5f) / segs;
+        auto sg = juce::Rectangle<float> (bar.getX() + i * bar.getWidth() / segs, bar.getY(), bar.getWidth() / segs - 2.f, bar.getHeight());
+        g.setColour (m >= v ? zone (v) : zone (v).withAlpha (0.12f));
+        g.fillRoundedRectangle (sg, 1.f);
+    }
+}
+
+void BellaVoceEditor::paintWaves (juce::Graphics& g, juce::Rectangle<float> a)
+{
+    g.setColour (juce::Colour (0xff0b0c0d));
+    g.fillRect (a);
+    auto lane = [&] (juce::Rectangle<float> r, const bellavoce::WaveHistory& w, juce::Colour c, const juce::String& lbl)
+    {
+        const int n = bellavoce::WaveHistory::size;
+        const float cy = r.getCentreY(), h = r.getHeight() * 0.5f;
+        g.setColour (C::engrave); g.drawHorizontalLine ((int) cy, r.getX(), r.getRight());
+        for (int x = 0; x < (int) r.getWidth(); ++x)
+        {
+            const int i = x * n / (int) r.getWidth();
+            const float lo = juce::jlimit (-1.f, 1.f, w.minAt (i)), hi = juce::jlimit (-1.f, 1.f, w.maxAt (i));
+            const float peak = std::max (std::abs (lo), std::abs (hi));
+            g.setColour (peak >= 0.999f ? C::ledRed : (peak >= 0.5f ? C::ledAmber : c));      // oltre -6 dB ambra, a 0 dB rosso
+            g.drawVerticalLine ((int) r.getX() + x, cy - hi * h, cy - lo * h + 1.f);
+        }
+        g.setFont (ui::Fonts::label (10.f)); g.setColour (C::printDim);
+        g.drawText (lbl, r.reduced (4.f, 0.f), juce::Justification::topLeft, false);
+    };
+    auto top = a.removeFromTop (a.getHeight() / 2.f);
+    lane (top.reduced (0.f, 1.f), proc.inWave, C::printDim, "IN");
+    lane (a.reduced (0.f, 1.f), proc.outWave, C::ledGreen, "OUT");
 }
 
 void BellaVoceEditor::paint (juce::Graphics& g)

@@ -43,6 +43,9 @@ private:
     void setupKnob (Knob&, const juce::String& id, const juce::String& label);
     void paintKnobLabel (juce::Graphics&, const Knob&);
     void paintMonitor (juce::Graphics&, juce::Rectangle<float>);
+    void paintLedMeter (juce::Graphics&, juce::Rectangle<float>, float db, float holdDb, const juce::String& label);
+    void paintLufs (juce::Graphics&, juce::Rectangle<float>);
+    void paintWaves (juce::Graphics&, juce::Rectangle<float>);
     void refreshPresets();
     void openAudio (const juce::File&);
     void buildOverview();
@@ -71,6 +74,10 @@ private:
     bellavoce::Meters shown;
     std::array<float, bellavoce::numBlocks> lane {};
     float noteHold = 0;
+    float inDb = -100, outDb = -100, inHold = -100, outHold = -100; int inHoldT = 0, outHoldT = 0;
+    float lufsI = -100;
+    juce::TextButton lufsReset { "RESET" };
+    juce::Rectangle<int> meterArea, waveArea2;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BellaVoceEditor)
 };
