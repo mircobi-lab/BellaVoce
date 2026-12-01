@@ -6,7 +6,7 @@ using namespace bellavoce;
 
 namespace
 {
-constexpr int W = 1120, H = 724;
+constexpr int W = 1120, H = 724, playerH = 74;
 const juce::Colour laneColour[numBlocks] = { C::ledBlue, C::ledGreen, C::ledGreen, C::ledRed, C::ledAmber, C::ledBlue };
 
 juce::String noteName (float hz)
@@ -117,8 +117,55 @@ BellaVoceEditor::BellaVoceEditor (BellaVoceProcessor& p) : AudioProcessorEditor 
     for (auto* k : { &inKnob, &pitchKnob, &outKnob }) k->s.getProperties().set ("bipolar", true);
     for (auto& m : modules) if (m.modKnob) m.modKnob->s.getProperties().set ("bipolar", false);
 
+    if (proc.isStandalone())
+    {
+        for (auto* b : { &openButton, &playButton, &stopButton, &loopButton, &exportButton }) addAndMakeVisible (*b);
+        playButton.setClickingTogglesState (true);
+        playButton.getProperties().set ("ledColour", "ff3ee05c");
+        loopButton.setClickingTogglesState (true);
+        loopButton.getProperties().set ("ledColour", "ffffb020");
+        loopButton.setToggleState (proc.looping.load(), juce::dontSendNotification);
+        openButton.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> ("Apri un file audio", juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.mp3;*.flac;*.aif;*.aiff;*.ogg");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [this] (const juce::FileChooser& fc) { if (fc.getResult().existsAsFile()) openAudio (fc.getResult()); });
+        };
+        playButton.onClick = [this] { proc.setPlaying (playButton.getToggleState()); };
+        stopButton.onClick = [this] { proc.stopPlayer(); playButton.setToggleState (false, juce::dontSendNotification); };
+        loopButton.onClick = [this] { proc.looping = loopButton.getToggleState(); };
+        exportButton.onClick = [this]
+        {
+            if (proc.playerBuffer() == nullptr || busy.load() >= 0) return;
+            auto def = proc.playerFile.getSiblingFile (proc.playerFile.getFileNameWithoutExtension() + " - BellaVoce.wav");
+            chooser = std::make_unique<juce::FileChooser> ("Esporta il file elaborato", def, "*.wav");
+            chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [this] (const juce::FileChooser& fc)
+            {
+                auto f = fc.getResult();
+                if (f == juce::File()) return;
+                f = f.withFileExtension ("wav");
+                busy = 0.f; playerMessage = "ESPORTAZIONE...";
+                juce::Component::SafePointer<BellaVoceEditor> safe (this);
+                auto* pr = &proc;
+                auto* prog = &busy;
+                juce::Thread::launch ([safe, pr, prog, f]
+                {
+                    const bool ok = pr->exportProcessed (f, [prog] (float v) { prog->store (v); });
+                    juce::MessageManager::callAsync ([safe, ok, f]
+                    {
+                        if (safe == nullptr) return;
+                        safe->busy = -1.f;
+                        safe->playerMessage = ok ? "SALVATO: " + f.getFileName().toUpperCase() : juce::String ("ESPORTAZIONE NON RIUSCITA");
+                        safe->repaint();
+                    });
+                });
+            });
+        };
+        buildOverview();
+    }
+
     refreshPresets();
-    setSize (W, H);
+    setSize (W, H + (proc.isStandalone() ? playerH : 0));
     startTimerHz (30);
 }
 
@@ -151,14 +198,128 @@ void BellaVoceEditor::timerCallback()
     }
     if (shown.pitchHz > 0) noteHold = 1.f; else noteHold *= 0.9f;
     if (presetBox.getSelectedId() != proc.getCurrentProgram() + 1) refreshPresets();
+    if (proc.isStandalone())
+    {
+        if (proc.needsReload.exchange (false) && proc.playerFile.existsAsFile()) openAudio (proc.playerFile);
+        if (playButton.getToggleState() != proc.playing.load()) playButton.setToggleState (proc.playing.load(), juce::dontSendNotification);
+        repaint (playerArea);
+    }
     aButton.setToggleState (proc.activeSlot == 0, juce::dontSendNotification);
     bButton.setToggleState (proc.activeSlot == 1, juce::dontSendNotification);
     repaint (monitorArea);
 }
 
+bool BellaVoceEditor::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    if (! proc.isStandalone()) return false;
+    for (auto& f : files) if (juce::File (f).hasFileExtension ("wav;mp3;flac;aif;aiff;ogg")) return true;
+    return false;
+}
+
+void BellaVoceEditor::filesDropped (const juce::StringArray& files, int, int)
+{
+    for (auto& f : files) if (juce::File (f).hasFileExtension ("wav;mp3;flac;aif;aiff;ogg")) { openAudio (juce::File (f)); return; }
+}
+
+void BellaVoceEditor::openAudio (const juce::File& f)
+{
+    if (busy.load() >= 0) return;
+    busy = 0.5f;
+    playerMessage = "CARICO " + f.getFileName().toUpperCase() + "...";
+    playButton.setToggleState (false, juce::dontSendNotification);
+    repaint();
+    juce::Component::SafePointer<BellaVoceEditor> safe (this);
+    auto* pr = &proc;
+    juce::Thread::launch ([safe, pr, f]
+    {
+        const auto err = pr->loadAudioFile (f);
+        juce::MessageManager::callAsync ([safe, err]
+        {
+            if (safe == nullptr) return;
+            safe->busy = -1.f;
+            safe->playerMessage = err;
+            safe->buildOverview();
+            safe->repaint();
+        });
+    });
+}
+
+void BellaVoceEditor::buildOverview()
+{
+    overview.clear();
+    auto b = proc.playerBuffer();
+    if (b == nullptr || b->getNumSamples() == 0) return;
+    const int bins = 900, n = b->getNumSamples();
+    overview.assign ((size_t) bins, 0.f);
+    for (int i = 0; i < bins; ++i)
+    {
+        const int s0 = (int) ((juce::int64) n * i / bins), s1 = (int) ((juce::int64) n * (i + 1) / bins);
+        float pk = 0;
+        for (int c = 0; c < b->getNumChannels(); ++c) pk = juce::jmax (pk, b->getMagnitude (c, s0, juce::jmax (1, s1 - s0)));
+        overview[(size_t) i] = pk;
+    }
+}
+
+void BellaVoceEditor::mouseDown (const juce::MouseEvent& e)
+{
+    if (proc.isStandalone() && waveArea.contains (e.getPosition()) && proc.playLength() > 0)
+        proc.seek ((e.position.x - (float) waveArea.getX()) / (float) waveArea.getWidth());
+}
+void BellaVoceEditor::mouseDrag (const juce::MouseEvent& e) { mouseDown (e); }
+
+void BellaVoceEditor::paintPlayer (juce::Graphics& g)
+{
+    auto f = playerArea.toFloat();
+    ui::paintEngravedLine (g, f.getTopLeft(), f.getTopRight());
+    ui::paintChip (g, juce::Rectangle<float> (f.getX(), f.getY() + 5.f, 70.f, 15.f), "LETTORE");
+    auto wa = waveArea.toFloat();
+    ui::paintRecess (g, wa);
+    auto in = wa.reduced (6.f, 4.f);
+    const juce::int64 len = proc.playLength();
+    const float frac = len > 0 ? (float) proc.playPos.load() / (float) len : 0.f;
+    if (! overview.empty())
+    {
+        const float cy = in.getCentreY(), h = in.getHeight() * 0.48f;
+        for (size_t i = 0; i < overview.size(); ++i)
+        {
+            const float x = in.getX() + in.getWidth() * (float) i / (float) overview.size();
+            const bool done = (float) i / (float) overview.size() < frac;
+            g.setColour ((done ? C::ledGreen : C::printDim).withAlpha (done ? 0.9f : 0.45f));
+            const float a = juce::jmin (1.f, overview[i]) * h;
+            g.drawVerticalLine ((int) x, cy - a, cy + a + 1.f);
+        }
+        g.setColour (C::print);
+        g.drawVerticalLine ((int) (in.getX() + in.getWidth() * frac), in.getY(), in.getBottom());
+    }
+    juce::String text;
+    if (busy.load() >= 0) text = playerMessage + (playerMessage.startsWith ("ESPORT") ? "  " + juce::String (juce::roundToInt (busy.load() * 100.f)) + "%" : juce::String());
+    else if (playerMessage.isNotEmpty()) text = playerMessage;
+    else if (len > 0)
+    {
+        auto t = [] (double sec) { const int s = (int) sec; return juce::String (s / 60) + ":" + juce::String (s % 60).paddedLeft ('0', 2); };
+        text = proc.playerName.toUpperCase() + "   " + t ((double) proc.playPos.load() / proc.playerRate()) + " / " + t ((double) len / proc.playerRate());
+    }
+    else text = "APRI O TRASCINA QUI UN FILE MP3, WAV O FLAC";
+    g.setFont (ui::Fonts::label (12.f));
+    g.setColour (C::print);
+    g.drawText (text, in.reduced (8.f, 0.f), overview.empty() ? juce::Justification::centred : juce::Justification::topLeft, true);
+}
+
 void BellaVoceEditor::resized()
 {
     auto r = getLocalBounds().reduced (14, 10);
+    if (proc.isStandalone())
+    {
+        playerArea = r.removeFromBottom (playerH - 8);
+        r.removeFromBottom (8);
+        auto p = playerArea.withTrimmedTop (26);
+        openButton.setBounds (p.removeFromLeft (100).withSizeKeepingCentre (100, 28)); p.removeFromLeft (8);
+        playButton.setBounds (p.removeFromLeft (72).withSizeKeepingCentre (72, 28)); p.removeFromLeft (6);
+        stopButton.setBounds (p.removeFromLeft (64).withSizeKeepingCentre (64, 28)); p.removeFromLeft (6);
+        loopButton.setBounds (p.removeFromLeft (68).withSizeKeepingCentre (68, 28)); p.removeFromLeft (12);
+        exportButton.setBounds (p.removeFromRight (120).withSizeKeepingCentre (120, 28)); p.removeFromRight (12);
+        waveArea = p.withSizeKeepingCentre (p.getWidth(), 40);
+    }
     header = r.removeFromTop (54);
     {
         auto h = header;
@@ -306,5 +467,6 @@ void BellaVoceEditor::paint (juce::Graphics& g)
     for (auto* k : { &inKnob, &pitchKnob, &mixKnob, &outKnob }) paintKnobLabel (g, *k);
     ui::paintPrinted (g, juce::Rectangle<float> ((float) globalArea.getRight() - 260.f, (float) globalArea.getY() + 6.f, 260.f, 13.f),
                       "LATENZA " + juce::String (juce::roundToInt (proc.getLatencySamples() * 1000.0 / juce::jmax (1.0, proc.getSampleRate()))) + " MS", 10.f, juce::Justification::right);
-    ui::paintLogo (g, getLocalBounds().toFloat().removeFromBottom (12.f).removeFromRight (120.f), false, ui::Imprint::debossed, juce::Justification::right);
+    if (proc.isStandalone()) paintPlayer (g);
+    else ui::paintLogo (g, getLocalBounds().toFloat().removeFromBottom (12.f).removeFromRight (120.f), false, ui::Imprint::debossed, juce::Justification::right);
 }

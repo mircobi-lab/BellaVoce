@@ -25,7 +25,20 @@ int main (int argc, char** argv)
         }
         proc.processBlock (buf, midi);
     }
+    if (argc > 3)     // prova del lettore dell'app autonoma: carica, suona, esporta
+    {
+        proc.forceStandalone = true;
+        const auto err = proc.loadAudioFile (juce::File::getCurrentWorkingDirectory().getChildFile (argv[3]));
+        std::printf ("carica %s: %s  campioni %lld\n", argv[3], err.isEmpty() ? "ok" : err.toRawUTF8(), (long long) proc.playLength());
+        proc.looping = false; proc.setPlaying (true);
+        for (int i = 0; i < 100; ++i) proc.processBlock (buf, midi);
+        std::printf ("posizione dopo 100 blocchi %lld, picco uscita %.3f\n", (long long) proc.playPos.load(), buf.getMagnitude (0, 0, block));
+        const bool ok = proc.exportProcessed (juce::File::getCurrentWorkingDirectory().getChildFile ("esportato.wav"), nullptr);
+        std::printf ("esportazione %s\n", ok ? "ok" : "fallita");
+        proc.seek (0.3);
+    }
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+    if (argc > 3) juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
     juce::MessageManager::getInstance()->runDispatchLoopUntil (400);
     juce::File out (juce::File::getCurrentWorkingDirectory().getChildFile (argc > 1 ? argv[1] : "bellavoce.png"));
     out.deleteFile();

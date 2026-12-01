@@ -3,13 +3,17 @@
 #include "PluginProcessor.h"
 #include "MBStudioLookAndFeel.h"
 
-class BellaVoceEditor : public juce::AudioProcessorEditor, private juce::Timer
+class BellaVoceEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer
 {
 public:
     explicit BellaVoceEditor (BellaVoceProcessor&);
     ~BellaVoceEditor() override;
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool isInterestedInFileDrag (const juce::StringArray&) override;
+    void filesDropped (const juce::StringArray&, int, int) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
 
 private:
     using APVTS = juce::AudioProcessorValueTreeState;
@@ -40,6 +44,9 @@ private:
     void paintKnobLabel (juce::Graphics&, const Knob&);
     void paintMonitor (juce::Graphics&, juce::Rectangle<float>);
     void refreshPresets();
+    void openAudio (const juce::File&);
+    void buildOverview();
+    void paintPlayer (juce::Graphics&);
 
     BellaVoceProcessor& proc;
     mbstudio::ui::HardwareLookAndFeel lnf;
@@ -55,6 +62,12 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
 
     juce::Rectangle<int> header, monitorArea, modArea, globalArea;
+    // lettore dell'app autonoma
+    juce::TextButton openButton { "APRI FILE" }, playButton { "PLAY" }, stopButton { "STOP" }, loopButton { "LOOP" }, exportButton { "ESPORTA WAV" };
+    juce::Rectangle<int> playerArea, waveArea;
+    std::vector<float> overview;
+    juce::String playerMessage;
+    std::atomic<float> busy { -1.f };        // avanzamento di caricamento o esportazione, -1 = fermo
     bellavoce::Meters shown;
     std::array<float, bellavoce::numBlocks> lane {};
     float noteHold = 0;

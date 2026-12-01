@@ -68,6 +68,8 @@ set(BV_SOURCES Source/PluginProcessor.cpp Source/PluginEditor.cpp)
 target_sources(BellaVoce PRIVATE ${BV_SOURCES})
 
 target_compile_definitions(BellaVoce PUBLIC
+    JUCE_USE_MP3AUDIOFORMAT=1
+    JUCE_USE_FLAC=1
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_JACK=0
@@ -90,6 +92,6 @@ if(BV_SNAPSHOT)
     mbstudio_ui_add(BellaVoceSnapshot)
     target_sources(BellaVoceSnapshot PRIVATE tools/snapshot.cpp ${BV_SOURCES})
     target_compile_definitions(BellaVoceSnapshot PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
-        JucePlugin_Name="BellaVoce" JucePlugin_IsSynth=0 JucePlugin_WantsMidiInput=0 JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0)
+        JUCE_USE_MP3AUDIOFORMAT=1 JUCE_USE_FLAC=1 JucePlugin_Name="BellaVoce" JucePlugin_IsSynth=0 JucePlugin_WantsMidiInput=0 JucePlugin_ProducesMidiOutput=0 JucePlugin_IsMidiEffect=0)
     target_link_libraries(BellaVoceSnapshot PRIVATE bellavoce_engine juce::juce_audio_utils)
 endif()

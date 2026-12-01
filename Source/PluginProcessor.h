@@ -51,11 +51,31 @@ public:
     bool loadPreset (const juce::File&);
 
     bellavoce::Meters meters() const;
+
+    // lettore di file (solo nell'app autonoma): il file entra nell'effetto al posto del microfono
+    bool isStandalone() const { return wrapperType == wrapperType_Standalone || forceStandalone; }
+    bool forceStandalone = false;                         // solo per le prove senza app
+    juce::String loadAudioFile (const juce::File&);          // vuota se tutto bene; da chiamare fuori dal thread audio
+    void setPlaying (bool p) { if (p && playPos.load() >= playLength()) playPos = 0; playing = p; }
+    void stopPlayer() { playing = false; playPos = 0; }
+    void seek (double fraction) { playPos = (juce::int64) (juce::jlimit (0.0, 1.0, fraction) * (double) playLength()); }
+    juce::int64 playLength() const { auto b = std::atomic_load (&player); return b ? b->getNumSamples() : 0; }
+    double playerRate() const { return playerSr; }
+    bool exportProcessed (const juce::File&, std::function<void (float)> progress);
+    std::atomic<bool> playing { false }, looping { true };
+    std::atomic<juce::int64> playPos { 0 };
+    juce::String playerName;
+    juce::File playerFile;
+    std::atomic<bool> needsReload { false };       // la frequenza della scheda audio e' cambiata dopo il caricamento
+    std::shared_ptr<juce::AudioBuffer<float>> playerBuffer() const { return std::atomic_load (&player); }
     juce::AudioProcessorValueTreeState params;
     juce::String currentName { "INIT" };
 
 private:
     bellavoce::Settings readSettings();
+    std::shared_ptr<juce::AudioBuffer<float>> player, retired;   // retired: la copia vecchia muore fuori dal thread audio
+    double playerSr = 48000;
+    double lastBpm = 120;
     void replaceAll (const juce::ValueTree&);
 
     bellavoce::Engine engine;
