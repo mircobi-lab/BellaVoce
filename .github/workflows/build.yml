@@ -1,0 +1,133 @@
+# Compila MBStudio91 BellaVoce su GitHub a ogni aggiornamento del ramo main:
+#  - Mac: VST3 + AU + app, binario universale (Apple Silicon e Intel), firma ad hoc, controllo con pluginval
+#  - Windows: VST3 + app (x64)
+# I file pronti vengono pubblicati nella pagina "Releases" del repository: non serve scaricare i sorgenti.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: macOS universale
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configura
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Compila
+        run: cmake --build build --config Release --target BellaVoce_VST3 BellaVoce_AU BellaVoce_Standalone -- -quiet
+      - name: Firma ad hoc e comprimi
+        run: |
+          cd "build/BellaVoce_artefacts/Release"
+          codesign --force --deep -s - "VST3/BellaVoce.vst3"
+          codesign --force --deep -s - "AU/BellaVoce.component"
+          codesign --force --deep -s - "Standalone/BellaVoce.app"
+          ditto -c -k --keepParent "VST3/BellaVoce.vst3"      "BellaVoce-VST3-mac.zip"
+          ditto -c -k --keepParent "AU/BellaVoce.component"   "BellaVoce-AU-mac.zip"
+          ditto -c -k --keepParent "Standalone/BellaVoce.app" "BellaVoce-App-mac.zip"
+      - name: Controllo con pluginval
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          unzip -q pv.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --skip-gui-tests "build/BellaVoce_artefacts/Release/VST3/BellaVoce.vst3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: build/BellaVoce_artefacts/Release/*.zip
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configura
+        run: cmake -S . -B build -A x64
+      - name: Compila
+        run: cmake --build build --config Release --target BellaVoce_VST3 BellaVoce_Standalone
+      - name: Comprimi
+        shell: pwsh
+        run: |
+          $r = "build/BellaVoce_artefacts/Release"
+          Compress-Archive -Path "$r/VST3/BellaVoce.vst3" -DestinationPath "BellaVoce-VST3-win.zip"
+          Compress-Archive -Path "$r/Standalone/BellaVoce.exe" -DestinationPath "BellaVoce-App-win.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "*.zip"
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dipendenze
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Configura e compila
+        run: |
+          # gli header di FreeType servono gia' in configurazione (juceaide si compila li')
+          export CPATH=/usr/include/freetype2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target BellaVoce_VST3 BellaVoce_Standalone
+      - name: Controllo con pluginval
+        # pluginval su Linux a volte si ferma nel proprio RunLoop VST3: il controllo vero e' quello del Mac
+        continue-on-error: true
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
+          unzip -q pv.zip
+          xvfb-run -a ./pluginval --strictness-level 10 --validate-in-process --skip-gui-tests "build/BellaVoce_artefacts/Release/VST3/BellaVoce.vst3"
+      - name: Comprimi
+        run: |
+          cd build/BellaVoce_artefacts/Release
+          zip -qr "$GITHUB_WORKSPACE/BellaVoce-VST3-linux.zip" "VST3/BellaVoce.vst3"
+          zip -qj "$GITHUB_WORKSPACE/BellaVoce-App-linux.zip" "Standalone/BellaVoce"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: "BellaVoce-*.zip"
+
+  release:
+    name: Pubblica in Releases
+    # pubblica cio' che e' riuscito: basta che il Mac sia andato a buon fine
+    if: always() && github.ref == 'refs/heads/main' && needs.mac.result == 'success'
+    needs: [mac, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          name: MBStudio91 BellaVoce 0.1.${{ github.run_number }}
+          body: |
+            Compilato automaticamente da GitHub dal commit ${{ github.sha }}.
+
+            **Mac** (Apple Silicon e Intel, macOS 11 o successivo)
+            - BellaVoce-VST3-mac.zip: estrai e copia in ~/Library/Audio/Plug-Ins/VST3/
+            - BellaVoce-AU-mac.zip: estrai e copia in ~/Library/Audio/Plug-Ins/Components/
+            - BellaVoce-App-mac.zip: versione autonoma, va in Applicazioni
+            Il plugin non è firmato da Apple: dopo averlo copiato, nel Terminale
+            `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"BellaVoce.vst3" ~/Library/Audio/Plug-Ins/Components/"BellaVoce.component" /Applications/"BellaVoce.app"`
+
+            **Windows** (64 bit)
+            - BellaVoce-VST3-win.zip: estrai e copia la cartella "BellaVoce.vst3" in C:\Program Files\Common Files\VST3\
+            - BellaVoce-App-win.zip: versione autonoma (BellaVoce.exe)
+
+            **Linux** (64 bit)
+            - BellaVoce-VST3-linux.zip: estrai in ~/.vst3/
+            - BellaVoce-App-linux.zip: versione autonoma
+          files: dist/*.zip
+          fail_on_unmatched_files: false

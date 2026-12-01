@@ -1,0 +1,310 @@
+#include "PluginEditor.h"
+
+namespace ui = mbstudio::ui;
+namespace C = mbstudio::ui::colours;
+using namespace bellavoce;
+
+namespace
+{
+constexpr int W = 1120, H = 724;
+const juce::Colour laneColour[numBlocks] = { C::ledBlue, C::ledGreen, C::ledGreen, C::ledRed, C::ledAmber, C::ledBlue };
+
+juce::String noteName (float hz)
+{
+    if (hz <= 0) return "--";
+    static const char* n[] = { "DO", "DO#", "RE", "RE#", "MI", "FA", "FA#", "SOL", "SOL#", "LA", "LA#", "SI" };
+    const int midi = juce::roundToInt (69 + 12 * std::log2 (hz / 440.f));
+    return juce::String (n[(midi % 12 + 12) % 12]) + juce::String (midi / 12 - 1);
+}
+int centsOff (float hz)
+{
+    const float m = 69 + 12 * std::log2 (hz / 440.f);
+    return juce::roundToInt ((m - std::round (m)) * 100.f);
+}
+}
+
+BellaVoceEditor::BellaVoceEditor (BellaVoceProcessor& p) : AudioProcessorEditor (p), proc (p)
+{
+    setLookAndFeel (&lnf);
+    auto& s = proc.params;
+
+    addAndMakeVisible (presetBox);
+    presetBox.onChange = [this] { const int id = presetBox.getSelectedId(); if (id > 0 && id - 1 != proc.getCurrentProgram()) { proc.setCurrentProgram (id - 1); repaint(); } };
+    for (auto* b : { &prevButton, &nextButton, &loadButton, &saveButton, &aButton, &bButton }) addAndMakeVisible (*b);
+    prevButton.onClick = [this] { proc.setCurrentProgram (juce::jmax (0, proc.getCurrentProgram() - 1)); refreshPresets(); };
+    nextButton.onClick = [this] { proc.setCurrentProgram (juce::jmin (proc.getNumPrograms() - 1, proc.getCurrentProgram() + 1)); refreshPresets(); };
+    for (auto* b : { &aButton, &bButton })
+    {
+        b->setClickingTogglesState (true);
+        b->setRadioGroupId (77);
+        b->getProperties().set ("ledColour", "ffffb020");
+    }
+    aButton.setToggleState (true, juce::dontSendNotification);
+    aButton.onClick = [this] { if (proc.activeSlot != 0) proc.recallSlot (0); };
+    bButton.onClick = [this] { if (proc.activeSlot != 1) proc.recallSlot (1); };
+    saveButton.onClick = [this]
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Salva preset BellaVoce", presetFolder().getChildFile (proc.currentName.toLowerCase() + ".bvoce"), "*.bvoce");
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting, [this] (const juce::FileChooser& fc)
+        {
+            auto f = fc.getResult();
+            if (f == juce::File()) return;
+            proc.savePreset (f.withFileExtension ("bvoce"));
+            repaint();
+        });
+    };
+    loadButton.onClick = [this]
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Carica preset BellaVoce", presetFolder(), "*.bvoce");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this] (const juce::FileChooser& fc)
+        {
+            if (fc.getResult().existsAsFile()) proc.loadPreset (fc.getResult());
+            repaint();
+        });
+    };
+
+    for (int b = 0; b < numBlocks; ++b)
+    {
+        auto& m = modules[(size_t) b];
+        const juce::String id = blockIds[b];
+        m.on.setClickingTogglesState (true);
+        m.on.getProperties().set ("ledColour", "ff3ee05c");
+        addAndMakeVisible (m.on);
+        m.onA = std::make_unique<APVTS::ButtonAttachment> (s, id + "_on", m.on);
+        for (auto* n : styleNames (b)) m.style.addItem (juce::String::fromUTF8 (n), m.style.getNumItems() + 1);
+        addAndMakeVisible (m.style);
+        m.styleA = std::make_unique<APVTS::ComboBoxAttachment> (s, id + "_sty", m.style);
+        setupKnob (m.amount, id + "_amt", "QUANTITA'");
+        if (b == Resonance || b == Spectral)
+        {
+            const juce::String mid = b == Resonance ? "resmod" : "specmod";
+            m.extraButton = std::make_unique<juce::TextButton> ("MOD");
+            m.extraButton->setClickingTogglesState (true);
+            m.extraButton->getProperties().set ("ledColour", "ff3d8bff");
+            addAndMakeVisible (*m.extraButton);
+            m.extraA = std::make_unique<APVTS::ButtonAttachment> (s, mid, *m.extraButton);
+            m.modKnob = std::make_unique<Knob>();
+            setupKnob (*m.modKnob, mid + "amt", "MOD");
+        }
+        if (b == Vibrato)
+        {
+            m.extraButton = std::make_unique<juce::TextButton> ("SYNC");
+            m.extraButton->setClickingTogglesState (true);
+            m.extraButton->getProperties().set ("ledColour", "ffffb020");
+            addAndMakeVisible (*m.extraButton);
+            m.extraA = std::make_unique<APVTS::ButtonAttachment> (s, "vibsync", *m.extraButton);
+            m.div = std::make_unique<juce::ComboBox>();
+            for (auto* n : divisionNames()) m.div->addItem (n, m.div->getNumItems() + 1);
+            addAndMakeVisible (*m.div);
+            m.divA = std::make_unique<APVTS::ComboBoxAttachment> (s, "vibdiv", *m.div);
+        }
+    }
+
+    lfoShape.addItemList ({ "SINE", "TRI", "S&H" }, 1);
+    for (auto* n : divisionNames()) lfoDiv.addItem (n, lfoDiv.getNumItems() + 1);
+    for (auto* c : { &lfoShape, &lfoDiv }) addAndMakeVisible (*c);
+    lfoShapeA = std::make_unique<APVTS::ComboBoxAttachment> (s, "lfoshape", lfoShape);
+    lfoDivA = std::make_unique<APVTS::ComboBoxAttachment> (s, "lfodiv", lfoDiv);
+    lfoSync.setClickingTogglesState (true);
+    lfoSync.getProperties().set ("ledColour", "ffffb020");
+    addAndMakeVisible (lfoSync);
+    lfoSyncA = std::make_unique<APVTS::ButtonAttachment> (s, "lfosync", lfoSync);
+    setupKnob (lfoRate, "lfohz", "VELOCITA'");
+    setupKnob (inKnob, "in", "INGRESSO");
+    setupKnob (pitchKnob, "pitch", "INTONAZIONE");
+    setupKnob (mixKnob, "mix", "MIX");
+    setupKnob (outKnob, "out", "USCITA");
+    for (auto* k : { &inKnob, &pitchKnob, &outKnob }) k->s.getProperties().set ("bipolar", true);
+    for (auto& m : modules) if (m.modKnob) m.modKnob->s.getProperties().set ("bipolar", false);
+
+    refreshPresets();
+    setSize (W, H);
+    startTimerHz (30);
+}
+
+BellaVoceEditor::~BellaVoceEditor() { setLookAndFeel (nullptr); }
+
+void BellaVoceEditor::setupKnob (Knob& k, const juce::String& id, const juce::String& label)
+{
+    k.label = juce::String::fromUTF8 (label.toRawUTF8());
+    k.s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 70, 16);
+    addAndMakeVisible (k.s);
+    k.a = std::make_unique<APVTS::SliderAttachment> (proc.params, id, k.s);
+}
+
+void BellaVoceEditor::refreshPresets()
+{
+    presetBox.clear (juce::dontSendNotification);
+    presetBox.addSectionHeading ("MBSTUDIO91");
+    for (int i = 0; i < proc.getNumPrograms(); ++i)
+        presetBox.addItem (juce::String (i + 1).paddedLeft ('0', 2) + "  " + juce::String::fromUTF8 (proc.getProgramName (i).toRawUTF8()), i + 1);
+    presetBox.setSelectedId (proc.getCurrentProgram() + 1, juce::dontSendNotification);
+}
+
+void BellaVoceEditor::timerCallback()
+{
+    shown = proc.meters();
+    for (int b = 0; b < numBlocks; ++b)
+    {
+        const float t = proc.params.getRawParameterValue (juce::String (blockIds[b]) + "_on")->load() > 0.5f ? shown.activity[(size_t) b] : 0.f;
+        lane[(size_t) b] += (t - lane[(size_t) b]) * (t > lane[(size_t) b] ? 0.6f : 0.15f);
+    }
+    if (shown.pitchHz > 0) noteHold = 1.f; else noteHold *= 0.9f;
+    if (presetBox.getSelectedId() != proc.getCurrentProgram() + 1) refreshPresets();
+    aButton.setToggleState (proc.activeSlot == 0, juce::dontSendNotification);
+    bButton.setToggleState (proc.activeSlot == 1, juce::dontSendNotification);
+    repaint (monitorArea);
+}
+
+void BellaVoceEditor::resized()
+{
+    auto r = getLocalBounds().reduced (14, 10);
+    header = r.removeFromTop (54);
+    {
+        auto h = header;
+        bButton.setBounds (h.removeFromRight (44).withSizeKeepingCentre (44, 28)); h.removeFromRight (4);
+        aButton.setBounds (h.removeFromRight (44).withSizeKeepingCentre (44, 28)); h.removeFromRight (12);
+        saveButton.setBounds (h.removeFromRight (76).withSizeKeepingCentre (76, 28)); h.removeFromRight (6);
+        loadButton.setBounds (h.removeFromRight (84).withSizeKeepingCentre (84, 28)); h.removeFromRight (12);
+        nextButton.setBounds (h.removeFromRight (30).withSizeKeepingCentre (30, 28));
+        presetBox.setBounds (h.removeFromRight (250).withSizeKeepingCentre (250, 28));
+        prevButton.setBounds (h.removeFromRight (30).withSizeKeepingCentre (30, 28));
+    }
+    r.removeFromTop (6);
+    monitorArea = r.removeFromTop (150);
+    r.removeFromTop (12);
+    auto bottom = r.removeFromBottom (140);
+    const int mw = (r.getWidth() - 2 * 14) / 3, mh = (r.getHeight() - 12) / 2;
+    for (int b = 0; b < numBlocks; ++b)
+    {
+        auto& m = modules[(size_t) b];
+        m.area = { r.getX() + (b % 3) * (mw + 14), r.getY() + (b / 3) * (mh + 12), mw, mh };
+        auto a = m.area.withTrimmedTop (26);
+        m.on.setBounds (m.area.getRight() - 56, m.area.getY() + 2, 56, 22);
+        auto left = a.removeFromLeft (a.getWidth() * 55 / 100).reduced (0, 4);
+        m.style.setBounds (left.removeFromTop (26));
+        left.removeFromTop (8);
+        if (m.extraButton) m.extraButton->setBounds (left.removeFromTop (24).removeFromLeft (72));
+        if (m.div) { left.removeFromTop (6); m.div->setBounds (left.removeFromTop (24).removeFromLeft (90)); }
+        if (m.modKnob) m.modKnob->s.setBounds (left.withTrimmedTop (16).removeFromLeft (80).withTrimmedBottom (0));
+        m.amount.s.setBounds (a.withTrimmedTop (16).reduced (6, 0));
+    }
+
+    bottom.removeFromTop (12);
+    modArea = bottom.removeFromLeft (bottom.getWidth() / 2 - 7);
+    bottom.removeFromLeft (14);
+    globalArea = bottom;
+    {
+        auto a = modArea.withTrimmedTop (28);
+        auto col = a.removeFromLeft (120);
+        lfoShape.setBounds (col.removeFromTop (26).withTrimmedTop (0));
+        col.removeFromTop (10);
+        lfoSync.setBounds (col.removeFromTop (24).removeFromLeft (80));
+        col.removeFromTop (8);
+        lfoDiv.setBounds (col.removeFromTop (24).removeFromLeft (90));
+        a.removeFromLeft (10);
+        lfoRate.s.setBounds (a.removeFromLeft (110).withTrimmedTop (16));
+    }
+    {
+        auto a = globalArea.withTrimmedTop (28);
+        const int kw = a.getWidth() / 4;
+        for (auto* k : { &inKnob, &pitchKnob, &mixKnob, &outKnob }) k->s.setBounds (a.removeFromLeft (kw).withTrimmedTop (16).reduced (4, 0));
+    }
+}
+
+void BellaVoceEditor::paintKnobLabel (juce::Graphics& g, const Knob& k)
+{
+    auto b = k.s.getBounds().toFloat();
+    ui::paintPrinted (g, b.withY (b.getY() - 15.f).withHeight (13.f), k.label, 11.f);
+}
+
+void BellaVoceEditor::paintMonitor (juce::Graphics& g, juce::Rectangle<float> a)
+{
+    ui::paintRecess (g, a);
+    auto in = a.reduced (14.f, 10.f);
+    // nota cantata
+    auto noteA = in.removeFromLeft (220.f);
+    const bool hasPitch = shown.pitchHz > 0;
+    g.setColour ((hasPitch ? C::print : C::printDim).withAlpha (hasPitch ? 1.f : 0.35f + 0.3f * noteHold));
+    g.setFont (ui::Fonts::display (64.f));
+    g.drawText (noteName (shown.pitchHz), noteA.removeFromTop (84.f), juce::Justification::centredLeft, false);
+    g.setFont (ui::Fonts::label (14.f));
+    g.setColour (C::printDim);
+    const juce::String info = hasPitch ? juce::String (shown.pitchHz, 1) + " Hz   " + (centsOff (shown.pitchHz) >= 0 ? "+" : "") + juce::String (centsOff (shown.pitchHz)) + " CENT"
+                                       : juce::String ("NESSUNA NOTA");
+    g.drawText (info, noteA.removeFromTop (18.f), juce::Justification::centredLeft, false);
+    g.drawText ("USCITA " + juce::String (shown.outPitchSemis >= 0 ? "+" : "") + juce::String (shown.outPitchSemis, 2) + " ST   FORMANTI "
+                + juce::String (shown.formantSemis >= 0 ? "+" : "") + juce::String (shown.formantSemis, 1),
+                noteA.removeFromTop (18.f), juce::Justification::centredLeft, false);
+
+    // misuratori
+    auto meters = in.removeFromRight (70.f);
+    auto meter = [&] (juce::Rectangle<float> r, float db, const juce::String& lbl)
+    {
+        auto bar = r.withTrimmedBottom (16.f).withSizeKeepingCentre (10.f, r.getHeight() - 16.f);
+        g.setColour (juce::Colour (0xff111214)); g.fillRect (bar);
+        const float v = juce::jlimit (0.f, 1.f, (db + 60.f) / 60.f);
+        auto lit = bar.withTrimmedTop (bar.getHeight() * (1 - v));
+        g.setColour (db > -1.f ? C::ledRed : (db > -12.f ? C::ledAmber : C::ledGreen));
+        g.fillRect (lit);
+        ui::paintPrinted (g, r.removeFromBottom (14.f), lbl, 10.f);
+    };
+    meter (meters.removeFromLeft (35.f), shown.inputDb, "IN");
+    meter (meters, shown.outputDb, "OUT");
+
+    // corsie di attivita' dei sei blocchi
+    in.removeFromLeft (10.f); in.removeFromRight (16.f);
+    const float lh = in.getHeight() / numBlocks;
+    for (int b = 0; b < numBlocks; ++b)
+    {
+        auto row = juce::Rectangle<float> (in.getX(), in.getY() + b * lh, in.getWidth(), lh).reduced (0.f, 3.f);
+        const bool on = proc.params.getRawParameterValue (juce::String (blockIds[b]) + "_on")->load() > 0.5f;
+        ui::paintLed (g, { row.getX() + 6.f, row.getCentreY() }, 4.f, laneColour[b], on ? 0.35f + 0.65f * lane[(size_t) b] : 0.f);
+        g.setFont (ui::Fonts::label (12.f));
+        g.setColour (on ? C::print : C::printDim.withAlpha (0.5f));
+        g.drawText (blockName (b), row.withX (row.getX() + 18.f).withWidth (110.f), juce::Justification::centredLeft, false);
+        auto bar = row.withTrimmedLeft (132.f).reduced (0.f, 4.f);
+        g.setColour (juce::Colour (0xff111214)); g.fillRect (bar);
+        if (on)
+        {
+            g.setColour (laneColour[b].withAlpha (0.85f));
+            g.fillRect (bar.withWidth (bar.getWidth() * juce::jlimit (0.f, 1.f, lane[(size_t) b])));
+            const int sty = juce::roundToInt (proc.params.getRawParameterValue (juce::String (blockIds[b]) + "_sty")->load());
+            g.setColour (C::print.withAlpha (0.8f));
+            g.setFont (ui::Fonts::label (10.f));
+            g.drawText (juce::String::fromUTF8 (styleNames (b)[(size_t) juce::jlimit (0, (int) styleNames (b).size() - 1, sty)]),
+                        bar.reduced (6.f, 0.f), juce::Justification::centredRight, false);
+        }
+    }
+}
+
+void BellaVoceEditor::paint (juce::Graphics& g)
+{
+    ui::paintChassis (g, getLocalBounds());
+    ui::paintBrand (g, header.toFloat().removeFromLeft (340).withSizeKeepingCentre (340, 36), "BELLAVOCE");
+    ui::paintPrinted (g, juce::Rectangle<float> ((float) presetBox.getX(), (float) presetBox.getBottom() + 1.f, (float) presetBox.getWidth(), 12.f),
+                      proc.currentName, 10.f);
+
+    auto section = [&] (juce::Rectangle<int> a, const juce::String& title)
+    {
+        auto f = a.toFloat();
+        ui::paintEngravedLine (g, f.getTopLeft(), f.getTopRight());
+        ui::paintChip (g, juce::Rectangle<float> (f.getX(), f.getY() + 5.f, 12.f + (float) title.length() * 7.4f, 15.f), title);
+    };
+    paintMonitor (g, monitorArea.toFloat());
+    for (int b = 0; b < numBlocks; ++b)
+    {
+        auto& m = modules[(size_t) b];
+        section (m.area, blockName (b));
+        paintKnobLabel (g, m.amount);
+        if (m.modKnob) paintKnobLabel (g, *m.modKnob);
+    }
+    section (modArea, "MODULAZIONE");
+    ui::paintPrinted (g, juce::Rectangle<float> ((float) modArea.getRight() - 220.f, (float) modArea.getY() + 6.f, 220.f, 13.f), "AGISCE SU RISONANZA E SPETTRO", 10.f, juce::Justification::right);
+    paintKnobLabel (g, lfoRate);
+    section (globalArea, "GLOBALE");
+    for (auto* k : { &inKnob, &pitchKnob, &mixKnob, &outKnob }) paintKnobLabel (g, *k);
+    ui::paintPrinted (g, juce::Rectangle<float> ((float) globalArea.getRight() - 260.f, (float) globalArea.getY() + 6.f, 260.f, 13.f),
+                      "LATENZA " + juce::String (juce::roundToInt (proc.getLatencySamples() * 1000.0 / juce::jmax (1.0, proc.getSampleRate()))) + " MS", 10.f, juce::Justification::right);
+    ui::paintLogo (g, getLocalBounds().toFloat().removeFromBottom (12.f).removeFromRight (120.f), false, ui::Imprint::debossed, juce::Justification::right);
+}
